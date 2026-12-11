@@ -17,12 +17,22 @@ def fix(json_string: str, allow_partial: Union[Allow, int] = ALL):
 
 def _fix(json_string: str, allow: Allow, is_top_level=False):
     try:
-        result = complete_any(json_string.strip(), allow, is_top_level)
+        # Only strip leading blanks for inspection: trailing blanks may be the content of an
+        # unfinished string, and only the leading offset is needed to map positions back.
+        start = len(json_string) - len(json_string.lstrip())
+        result = complete_any(json_string.lstrip(), allow, is_top_level)
         if result is False:
             raise PartialJSON
 
         index, completion = result
-        return json_string[:index], ("" if completion is True else completion)
+        end = start + index
+
+        if is_top_level and completion is True and not json_string[end:].strip():
+            # The whole top-level value was consumed (only blanks remain). Keep the input as-is
+            # so leading/trailing whitespace is preserved and both completion paths agree.
+            return json_string, ""
+
+        return json_string[:end], ("" if completion is True else completion)
 
     except (AssertionError, IndexError) as err:
         raise MalformedJSON(*err.args) from err
@@ -45,13 +55,16 @@ def complete_any(json_string: str, allow: Allow, is_top_level=False) -> Complete
         return complete_str(json_string, allow)
 
     if char in "1234567890":
-        return complete_num(json_string, allow, is_top_level)
+        return complete_num(json_string.rstrip(), allow, is_top_level)
 
     if char == "[":
         return complete_arr(json_string, allow)
 
     if char == "{":
         return complete_obj(json_string, allow)
+
+    # Trailing blanks are not part of a literal, so they can be ignored while recovering it.
+    json_string = json_string.rstrip()
 
     if json_string.startswith("null"):
         return (4, True)
@@ -92,6 +105,55 @@ def complete_any(json_string: str, allow: Allow, is_top_level=False) -> Complete
     raise MalformedJSON(f"Unexpected character {char}")
 
 
+def safe_string_end(json_string: str, end: int) -> int:
+    """Return the largest cut ``<= end`` whose retained content is valid UTF-8 text.
+
+    An incomplete string may be cut right after an unpaired surrogate, either as a raw code
+    point or as an escaped ``\\uD800``-``\\uDFFF``.  Decoding such a snapshot yields a lone
+    surrogate that cannot be encoded as UTF-8, and the next chunk would replace it with the
+    decoded pair, i.e. the delivered content would roll back.  Cutting before the lone
+    surrogate keeps every snapshot both UTF-8 encodable and a correct prefix of the final
+    value; the code point is exposed once its counterpart has arrived.
+    """
+
+    is_high = lambda code: 0xD800 <= code <= 0xDBFF
+    is_low = lambda code: 0xDC00 <= code <= 0xDFFF
+
+    def hex4(start: int):
+        digits = json_string[start : start + 4]
+        if len(digits) == 4 and all(char in "0123456789abcdefABCDEF" for char in digits):
+            return int(digits, 16)
+        return None
+
+    i = 1
+    while i < end:
+        char = json_string[i]
+
+        if "\ud800" <= char <= "\udfff":
+            # A raw surrogate code point can never be part of UTF-8 text, so stop before it.
+            return i
+
+        if char == "\\" and i + 1 < end and json_string[i + 1] == "u" and i + 6 <= end:
+            code = hex4(i + 2)
+            if code is not None:
+                if is_high(code):
+                    # A high surrogate is only safe once its encoded low counterpart is present.
+                    if i + 12 <= end and json_string[i + 6 : i + 8] == "\\u":
+                        low = hex4(i + 8)
+                        if low is not None and is_low(low):
+                            i += 12
+                            continue
+                    return i
+                if is_low(code):  # a low surrogate without a preceding high one
+                    return i
+                i += 6
+                continue
+
+        i += 2 if char == "\\" else 1
+
+    return end
+
+
 def complete_str(json_string: str, allow: Allow) -> CompleteResult:
     assert json_string[0] == '"'
 
@@ -122,22 +184,32 @@ def complete_str(json_string: str, allow: Allow) -> CompleteResult:
             count = index - len(text_before.rstrip("\\"))
             return count % 2 == 0
 
+        # Trailing blanks can be part of the unfinished string, but a dangling backslash or a
+        # raw control character cannot, so they delimit the content that may be kept.
+        trimmed_end = len(json_string.rstrip())
+        escape_end = min(i, trimmed_end)
+        if escape_end and json_string[escape_end - 1] == "\\" and not_escaped(escape_end - 1):
+            escape_end -= 1
+            i = escape_end
+        elif any(ord(char) < 32 for char in json_string[trimmed_end:]):
+            i = trimmed_end
+
         # \uXXXX
-        _u = json_string.rfind("\\u", max(0, i - 5), i)
+        _u = json_string.rfind("\\u", max(0, escape_end - 5), escape_end)
         if _u != -1 and not_escaped(_u):
-            return _u, '"'
+            return safe_string_end(json_string, _u), '"'
 
         # \UXXXXXXXX
-        _U = json_string.rfind("\\U", max(0, i - 9), i)
+        _U = json_string.rfind("\\U", max(0, escape_end - 9), escape_end)
         if _U != -1 and not_escaped(_U):
-            return _U, '"'
+            return safe_string_end(json_string, _U), '"'
 
         # \xXX
-        _x = json_string.rfind("\\x", max(0, i - 3), i)
+        _x = json_string.rfind("\\x", max(0, escape_end - 3), escape_end)
         if _x != -1 and not_escaped(_x):
-            return _x, '"'
+            return safe_string_end(json_string, _x), '"'
 
-        return i, '"'
+        return safe_string_end(json_string, i), '"'
 
 
 def complete_arr(json_string: str, allow: Allow) -> CompleteResult:
